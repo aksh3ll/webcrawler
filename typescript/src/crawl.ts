@@ -1,0 +1,201 @@
+import { JSDOM } from 'jsdom'
+import pLimit from 'p-limit';
+
+
+type ExtractedPageData = {
+    url: string;
+    heading: string;
+    first_paragraph: string;
+    outgoing_links: string[];
+    image_urls: string[];
+}
+
+type PageList = Record<string, number>;
+
+
+function normalizeURL(urlString: string): string {
+  const urlObj = new URL(urlString);
+  const hostPath = `${urlObj.hostname}${urlObj.pathname}`;
+  if (hostPath.length > 0 && hostPath.slice(-1) === "/") {
+    return hostPath.slice(0, -1);
+  }
+  return hostPath;
+}
+
+function getHeadingFromHTML(html: string): string {
+    const dom = new JSDOM(html);
+  const headings = dom.window.document.querySelectorAll('h1');
+  if (headings.length > 0) {
+    return headings[0].textContent || '';
+  }
+    return '';
+}
+
+function getFirstParagraphFromHTML(html: string): string {
+    const dom = new JSDOM(html);
+    const main = dom.window.document.querySelector('main');
+    let paragraphs: NodeListOf<HTMLParagraphElement>;
+    if (main) {
+        paragraphs = main.querySelectorAll('p');
+    } else {
+        paragraphs = dom.window.document.querySelectorAll('p');
+    }
+    if (paragraphs.length > 0) {
+        return paragraphs[0].textContent || '';
+    }
+    return '';
+}
+
+function getURLsFromHTMLTag(html: string, baseURL: string, tag: string, attr: string): string[] {
+    const dom = new JSDOM(html);
+    const urls: string[] = [];
+
+    const elements = dom.window.document.querySelectorAll(tag);
+    elements.forEach((element) => {
+        const url = element.getAttribute(attr);
+        if (url) {
+            try {
+                const validUrl: string = new URL(url, baseURL).href; // Validate URL
+                if (validUrl.startsWith('http')) { // Ensure URL is within the same domain
+                    urls.push(validUrl);
+                }
+            } catch (err) {
+                // TODO: Ignore invalid URLs until we can use a debug log.
+            }
+        }
+    });
+    return urls;
+}
+
+
+function getURLsFromHTML(html: string, baseURL: string): string[] {
+        return getURLsFromHTMLTag(html, baseURL, 'a', 'href');
+}
+
+function getImagesFromHTML(html: string, baseURL: string): string[] {
+        return getURLsFromHTMLTag(html, baseURL, 'img', 'src');
+}
+function extractPageData(html: string, pageURL: string): ExtractedPageData {
+  return {
+    url: pageURL,
+    heading: getHeadingFromHTML(html),
+    first_paragraph: getFirstParagraphFromHTML(html),
+    outgoing_links: getURLsFromHTML(html, pageURL),
+    image_urls: getImagesFromHTML(html, pageURL),
+  };
+}
+
+async function getHTML(url: string): Promise<string> {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000); // 5s timeout
+
+    try {
+        const response = await fetch(url,
+            { headers: { 'User-Agent': 'BootCrawler/1.0' }, signal: controller.signal, });
+        if (response.status >= 400) {
+            throw new Error(`Request failed with status: ${response.status}`);
+        }
+        const contentType = response.headers.get('Content-Type') ?? '';
+        if (!contentType.includes('text/html')) {
+            throw new Error(`Expected text/html but got: ${contentType}`);
+        }
+        const html = await response.text();
+        return html;
+    } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") {
+            throw new Error("Request timed out");
+        } else {
+            throw err;
+        }
+    } finally {
+        clearTimeout(timeoutId);
+    }
+}
+
+function isString(str: any): boolean {
+    return str !== null && typeof(str) === 'string' && str.trim() !== '';
+}
+
+async function crawlPage(
+  baseURL: string,
+  currentURL: string,
+  pages: PageList = {},
+): Promise<PageList> {
+    if (!isString(baseURL) || !isString(currentURL)) {
+        throw new Error('baseURL and currentURL should be valid string');
+    }
+    // Get a normalized version of the currentURL.
+    const normUrl: string = normalizeURL(currentURL);
+    // Make sure the currentURL is on the same domain as the baseURL.
+    // If it's not, just return the current pages.
+    if (!normUrl.startsWith(normalizeURL(baseURL))) {
+        return pages;
+    }
+    // If the pages object already has an entry for the normalized version of the current URL,
+    // just increment the count and return the current pages.
+    if (normUrl in pages) {
+        pages[normUrl]++;
+        return pages;
+    }
+    // Otherwise, add an entry to the pages object for the normalized version of the current URL, and set the count to 1.
+    pages[normUrl] = 1;
+    // Get the HTML from the current URL using our getHTML function, and add a print statement so you can watch your crawler in real-time.
+    let html: string;
+    try {
+        html = await getHTML(currentURL);
+    } catch (err) {
+        console.log(`Error fetching ${currentURL}: ${err}`);
+        return pages;
+    }
+    // Assuming all went well with the fetch request in the new function, get all the URLs from the response body HTML.
+    const data: ExtractedPageData = extractPageData(html, currentURL);
+    console.log(`Crawled ${data.url} with title: ${data.heading}`);
+    // Recursively crawl each URL you found on the page and update the pages to keep an aggregate count.
+    for (const url of data.outgoing_links) {
+        try {
+            await crawlPage(baseURL, url, pages);
+        } catch (err) {
+            console.log(`Error crawling ${url}: ${err}`);
+        }
+    }
+    // Finally, return the updated pages object.
+    return pages;
+}
+
+class ConcurrentCrawler {
+    private limit: ReturnType<typeof pLimit>;
+    private baseURL: string;
+    private pages: PageList;
+
+    constructor(baseURL: string, pages: PageList, concurrency: number) {
+        this.baseURL = baseURL;
+        this.pages = pages;
+        this.limit = pLimit(concurrency);
+    }
+
+    private addPageVisit(normalizedURL: string): boolean {
+        if (normalizedURL in this.pages) {
+            this.pages[normalizedURL]++;
+            return false;
+        }
+        this.pages[normalizedURL] = 1;
+        return true;
+    }
+
+    private async getHTML(currentURL: string): Promise<string> {
+        return getHTML(currentURL);
+    }
+}
+
+export {
+    normalizeURL,
+    getHeadingFromHTML,
+    getFirstParagraphFromHTML,
+    getURLsFromHTML,
+    getImagesFromHTML,
+    extractPageData,
+    ExtractedPageData,
+    getHTML,
+    crawlPage,
+    ConcurrentCrawler,
+};
