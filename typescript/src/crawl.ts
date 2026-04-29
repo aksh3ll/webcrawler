@@ -11,7 +11,7 @@ type ExtractedPageData = {
 }
 
 type PageList = Record<string, number>;
-
+type PageContent = Record<string, ExtractedPageData>;
 
 function normalizeURL(urlString: string): string {
   const urlObj = new URL(urlString);
@@ -90,6 +90,7 @@ async function getHTML(url: string): Promise<string> {
     const timeoutId = setTimeout(() => controller.abort(), 5000); // 5s timeout
 
     try {
+        console.log(`Fetching ${url}`);
         const response = await fetch(url,
             { headers: { 'User-Agent': 'BootCrawler/1.0' }, signal: controller.signal, });
         if (response.status >= 400) {
@@ -165,26 +166,74 @@ async function crawlPage(
 class ConcurrentCrawler {
     private limit: ReturnType<typeof pLimit>;
     private baseURL: string;
-    private pages: PageList;
+    private pages: Record<string, ExtractedPageData>;
+    private maxPages: number;
+    private shouldStop: boolean;
+    private allTasks: Set<Promise<void>>;
 
-    constructor(baseURL: string, pages: PageList, concurrency: number) {
+    constructor(baseURL: string, pages: PageContent, concurrency: number, maxPages: number) {
         this.baseURL = baseURL;
         this.pages = pages;
         this.limit = pLimit(concurrency);
+        this.maxPages = maxPages;
+        this.shouldStop = false;
+        this.allTasks = new Set();
     }
 
     private addPageVisit(normalizedURL: string): boolean {
-        if (normalizedURL in this.pages) {
-            this.pages[normalizedURL]++;
+        if (this.shouldStop) {
             return false;
         }
-        this.pages[normalizedURL] = 1;
+        if (Object.keys(this.pages).length >= this.maxPages) {
+            this.shouldStop = true;
+            console.log('Reached maximum number of pages to crawl.');
+            return false;
+        }
         return true;
     }
 
     private async getHTML(currentURL: string): Promise<string> {
-        return getHTML(currentURL);
+        return await this.limit(async () => {
+            return getHTML(currentURL);
+        });
     }
+
+    private async crawlPage(currentURL: string): Promise<void> {
+        if (this.shouldStop) {
+            return;
+        }
+        // Get a normalized version of the currentURL.
+        const normUrl: string = normalizeURL(currentURL);
+        // Make sure the currentURL is on the same domain as the baseURL.
+        // If it's not, just return the current pages.
+        if (!normUrl.startsWith(normalizeURL(this.baseURL))) {
+            return;
+        }
+        // Call your new addPageVisit method, if it is not a new page return early
+        if (!this.addPageVisit(normUrl)) {
+            return;
+        }
+        this.pages[normUrl] = null;
+        // Get the HTML from the current URL using your new getHTML method
+        const html = await this.getHTML(currentURL);
+        // Get all the data from the response body HTML
+        const data = extractPageData(html, currentURL);
+        this.pages[normUrl] = data;
+        // Create an array of promises for each URL by calling this.crawlPage(nextURL)
+        const crawlPromises = data.outgoing_links.map((url) => this.crawlPage(url));
+        // Use Promise.all() to await all the concurrent crawl promises
+        await Promise.all(crawlPromises);
+    }
+
+    public async crawl(): Promise<PageContent> {
+        await this.crawlPage(this.baseURL);
+        return this.pages;
+    }
+}
+
+async function crawlSiteAsync(baseURL: string, concurrency: number, maxPages: number): Promise<PageContent> {
+    const crawler = new ConcurrentCrawler(baseURL, {}, concurrency, maxPages);
+    return crawler.crawl();
 }
 
 export {
@@ -198,4 +247,7 @@ export {
     getHTML,
     crawlPage,
     ConcurrentCrawler,
+    crawlSiteAsync,
+    PageList,
+    PageContent,
 };
